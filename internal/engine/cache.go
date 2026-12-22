@@ -4910,7 +4910,9 @@ import (
 // v966: Python: calling a class from an HTTP-client module (`requests.Response()`,
 // `httpx.Timeout(...)`) builds an object and no longer makes the function io_direct. Opening a
 // client (`requests.Session()`, `aiohttp.ClientSession()`) still does.
-const cacheVersion = "v966"
+// v967: Python: super(type(self), self) and super(self.__class__, self) bind through the
+// MRO as super(Cls, self) naming the method's own class does.
+const cacheVersion = "v967"
 
 // ExtractorVersion is cacheVersion, named for callers outside this package.
 //
