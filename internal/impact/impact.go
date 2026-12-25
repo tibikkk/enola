@@ -17,7 +17,10 @@ import (
 
 // Request is one impact query; a zero bound means its default.
 type Request struct {
-	Target         string
+	Target string
+	// Targets are further nodes changed together with Target. With more than one,
+	// the report is the union of their dependents; see union.go.
+	Targets        []string
 	MaxDepth       int
 	MaxNodes       int
 	IncludeForward bool
@@ -30,6 +33,8 @@ type Request struct {
 // Report is the traversal, plus how the target was resolved when not by exact name.
 type Report struct {
 	Resolution *resolve.NameResolution `json:"resolution,omitempty"`
+	// Targets says how each target of a union was resolved; empty for one target.
+	Targets []TargetNote `json:"targets,omitempty"`
 	// Seeds names what was walked back from when the target stands for several
 	// nodes: the symbols a source file declares, the constants nested under a
 	// namespace, or the symbols declared beneath a directory. SeedKind says which.
@@ -89,25 +94,42 @@ var (
 
 // Analyze resolves the target and walks its dependents. An ambiguous target returns candidates, not an error.
 func Analyze(r resolve.Resolver, req Request) (Report, error) {
-	report, err := analyze(r, req)
+	var report Report
+	var err error
+	if targets := req.targets(); len(targets) > 1 {
+		report, err = analyzeUnion(r, req, targets)
+	} else {
+		if len(targets) == 1 {
+			req.Target = targets[0]
+		}
+		report, _, err = analyze(r, req)
+	}
 	if err != nil || req.FindCallers == nil {
 		return report, err
 	}
 	return withCallers(r.Store, report, req.FindCallers), nil
 }
 
-func analyze(r resolve.Resolver, req Request) (Report, error) {
+// walk is what one target's traversal started from: the names walked back from,
+// those its served routes are sought from, and a package's dependents.
+type walk struct {
+	names    []string
+	routes   []string
+	packages map[string]int
+}
+
+func analyze(r resolve.Resolver, req Request) (Report, walk, error) {
 	store := r.Store
 	if store == nil || store.Count() == 0 {
-		return Report{}, ErrNoFacts
+		return Report{}, walk{}, ErrNoFacts
 	}
 	graph := store.Graph()
 	if graph == nil {
-		return Report{}, ErrNoGraph
+		return Report{}, walk{}, ErrNoGraph
 	}
 
 	if req.Target == "" {
-		return Report{}, errors.New("target is required")
+		return Report{}, walk{}, errors.New("target is required")
 	}
 	// A call through an interface reaches an implementation the graph has no edge
 	// to: impact crosses it as traverse does, so the callers of the interface method
@@ -123,7 +145,7 @@ func analyze(r resolve.Resolver, req Request) (Report, error) {
 				Seeds:        seeds,
 				SeedKind:     SeedsFile,
 				ImpactResult: graph.ImpactSetOfDispatching(file, seeds, req.MaxDepth, req.MaxNodes, req.IncludeForward, dispatch),
-			}), seeds, nil), nil
+			}), seeds, nil), walk{names: seeds, routes: seeds}, nil
 		}
 		if dir, seeds, beside := declaredUnder(r, req.Target, "", false); len(seeds) > 0 {
 			return withEndpoints(store, withPackages(store, Report{
@@ -131,9 +153,9 @@ func analyze(r resolve.Resolver, req Request) (Report, error) {
 				Seeds:        seeds,
 				SeedKind:     SeedsDirectory,
 				ImpactResult: graph.ImpactSetOfDispatching(dir, append(seeds, beside...), req.MaxDepth, req.MaxNodes, req.IncludeForward, dispatch),
-			}), seeds, nil), nil
+			}), seeds, nil), walk{names: append(slices.Clone(seeds), beside...), routes: seeds}, nil
 		}
-		return Report{}, err
+		return Report{}, walk{}, err
 	}
 	if targetName != "" {
 		canonical, normalization := canonicalTarget(store, targetName)
@@ -156,7 +178,7 @@ func analyze(r resolve.Resolver, req Request) (Report, error) {
 				ByDepth: map[int][]facts.TraversalNode{},
 				Edges:   []facts.TraversalEdge{},
 			},
-		}, nil
+		}, walk{}, nil
 	}
 
 	// The node the query asked for: a name declared in several repositories is one
@@ -172,7 +194,7 @@ func analyze(r resolve.Resolver, req Request) (Report, error) {
 			Seeds:        res.Family,
 			SeedKind:     SeedsFamily,
 			ImpactResult: graph.ImpactSetOfDispatching(targetName, res.Family, req.MaxDepth, req.MaxNodes, req.IncludeForward, dispatch),
-		}), res.Family, nil), nil
+		}), res.Family, nil), walk{names: res.Family, routes: res.Family}, nil
 	}
 
 	// Python import endpoints name the file itself. Keep its declarations in the
@@ -190,7 +212,7 @@ func analyze(r resolve.Resolver, req Request) (Report, error) {
 		return withEndpoints(store, withPackages(store, Report{
 			Resolution: res, Seeds: names, SeedKind: SeedsFile,
 			ImpactResult: graph.ImpactSetOf(key, names, req.MaxDepth, req.MaxNodes, req.IncludeForward),
-		}), names, nil), nil
+		}), names, nil), walk{names: names, routes: names}, nil
 	}
 
 	// A namespace is its nested constants, and a directory holding no code of its
@@ -202,7 +224,7 @@ func analyze(r resolve.Resolver, req Request) (Report, error) {
 			Seeds:        seeds,
 			SeedKind:     SeedsNamespace,
 			ImpactResult: graph.ImpactSetOfDispatching(targetName, names, req.MaxDepth, req.MaxNodes, req.IncludeForward, dispatch),
-		}), names, nil), nil
+		}), names, nil), walk{names: names, routes: names}, nil
 	}
 	if repo, ok := directoryModule(store, targetName, keyRepo); ok {
 		if _, seeds, beside := declaredUnder(r, targetName, repo, true); len(seeds) > 0 {
@@ -212,7 +234,7 @@ func analyze(r resolve.Resolver, req Request) (Report, error) {
 				Seeds:        seeds,
 				SeedKind:     SeedsDirectory,
 				ImpactResult: graph.ImpactSetOfDispatching(key, names, req.MaxDepth, req.MaxNodes, req.IncludeForward, dispatch),
-			}), append([]string{key}, seeds...), nil), nil
+			}), append([]string{key}, seeds...), nil), walk{names: names, routes: append([]string{key}, seeds...)}, nil
 		}
 	}
 
@@ -237,11 +259,13 @@ func analyze(r resolve.Resolver, req Request) (Report, error) {
 		for _, m := range report.Modules {
 			packages[m.Module] = m.Depth
 		}
-		return withEndpoints(store, withPackages(store, report), append([]string{key}, own...), packages), nil
+		routes := append([]string{key}, own...)
+		return withEndpoints(store, withPackages(store, report), routes, packages), walk{names: names, routes: routes, packages: packages}, nil
 	}
 
 	result := graph.ImpactSetDispatching(key, req.MaxDepth, req.MaxNodes, req.IncludeForward, dispatch)
-	return withEndpoints(store, withPackages(store, Report{Resolution: res, ImpactResult: result}), graph.RollupSeeds(key), nil), nil
+	routes := graph.RollupSeeds(key)
+	return withEndpoints(store, withPackages(store, Report{Resolution: res, ImpactResult: result}), routes, nil), walk{names: []string{key}, routes: routes}, nil
 }
 
 // withEndpoints fills in Endpoints, the served routes whose handlers the change

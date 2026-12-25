@@ -1705,6 +1705,27 @@ func (g *Graph) ImpactSetOfDispatching(target string, names []string, maxDepth, 
 	return g.impactFrom(target, seeds, seeds, maxDepth, maxNodes, includeForward, dispatch)
 }
 
+// ImpactUnion is the impact of several targets changed together, each given as
+// the names its own walk starts from: one walk from all of them, so a dependent
+// they share is counted once and max_nodes caps the union. A target that depends
+// on another is part of the change, not a dependent. crossRepos are the
+// repositories to report as reached across repositories: which repository is
+// "another" depends on the target, so the caller says.
+func (g *Graph) ImpactUnion(label string, names, crossRepos []string, maxDepth, maxNodes int, includeForward bool, dispatch map[string][]string) ImpactResult {
+	result := g.ImpactSetOfDispatching(label, names, maxDepth, maxNodes, includeForward, dispatch)
+	result.CrossRepoImpact = nil
+	for _, repo := range sortedUnique(crossRepos) {
+		if result.Tally.ByRepo[repo] > 0 {
+			result.CrossRepoImpact = append(result.CrossRepoImpact, repo)
+		}
+	}
+	result.Summary = g.buildImpactSummary(result.ByDepth, result.Tally, result.TotalDependents)
+	if len(result.CrossRepoImpact) > 0 {
+		result.Summary += " — spans repos: " + strings.Join(result.CrossRepoImpact, ", ")
+	}
+	return result
+}
+
 // impactFrom walks back from seeds, and forward from forwardFrom when asked to.
 func (g *Graph) impactFrom(target string, seeds, forwardFrom []string, maxDepth, maxNodes int, includeForward bool, dispatch map[string][]string) ImpactResult {
 	if maxDepth <= 0 {

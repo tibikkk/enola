@@ -41,7 +41,15 @@ func (r *Runner) runImpact(ctx context.Context, args []string, stdout, stderr io
 		maxNodes       = fs.Int("max-nodes", 200, "cap on the nodes listed (1-500); the total reported stays exact")
 		includeForward = fs.Bool("include-forward", false, "also report what the target itself depends on")
 		factsPath      = fs.String("facts", "", factsFlagHelp)
+		also           []string
 	)
+	fs.Func("also", "another target changed along with <target>; repeat for each. The report is the union of their dependents", func(v string) error {
+		if v == "" {
+			return errors.New("empty target")
+		}
+		also = append(also, v)
+		return nil
+	})
 	fs.Usage = func() {
 		_, _ = fmt.Fprint(stderr,
 			"Usage: "+r.name()+" impact [flags] <target> [repo_path|config_path]\n\n"+
@@ -55,6 +63,9 @@ func (r *Runner) runImpact(ctx context.Context, args []string, stdout, stderr io
 				"matching too many nodes to choose between is not guessed at: the candidates\n"+
 				"are printed and nothing is traversed. A target matching a few is resolved to\n"+
 				"the best of them, and the report says which.\n\n"+
+				"For a change to several nodes, pass each further one with --also. The report\n"+
+				"is then the union of their dependents, each counted once, and --max-nodes caps\n"+
+				"the union.\n\n"+
 				"Use endpoint when what you have is a URL; use this when you have a symbol.\n\n"+
 				"By default it answers against the working tree, taking a snapshot when the one\n"+
 				"on disk is stale. --facts answers from a stored snapshot, with no working tree.\n\n"+
@@ -131,6 +142,7 @@ func (r *Runner) runImpact(ctx context.Context, args []string, stdout, stderr io
 	}
 	report, err := impact.Analyze(tgt.engine.Resolver(), impact.Request{
 		Target:         query,
+		Targets:        also,
 		MaxDepth:       *maxDepth,
 		MaxNodes:       *maxNodes,
 		IncludeForward: *includeForward,
@@ -166,9 +178,16 @@ func (r *Runner) runImpact(ctx context.Context, args []string, stdout, stderr io
 	// An empty list that exits 0 would read as "nothing depends on this".
 	res := report.Resolution
 	if !report.Resolved() {
+		query = res.Query
 		say("%q matches too many nodes to pick one, so nothing was traversed; "+
 			"pass an exact name or scope it with repo:, kind: or file:", query)
 		return usageError
+	}
+	for _, t := range report.Targets {
+		if t.Ambiguous {
+			say("%q matched several nodes; this report includes %s. "+
+				"Pass that name, or a scope, to ask without the guess", t.Query, t.Matched)
+		}
 	}
 	if res != nil && res.Ambiguous {
 		say("%q matched several nodes; this report is about %s. "+
@@ -186,6 +205,12 @@ func writeImpactHead(w *strings.Builder, report impact.Report) bool {
 			fmt.Fprintf(w, "  %s (%s)  %s\n", c.Name, c.Kind, c.File)
 		}
 		return false
+	}
+	if len(report.Targets) > 0 {
+		fmt.Fprintln(w, "the union of the dependents of these targets, each counted once; a target among them is part of the change, not a dependent:")
+		for _, t := range report.Targets {
+			fmt.Fprintf(w, "  %s\n", t.Describe())
+		}
 	}
 	n := len(report.Seeds)
 	switch {

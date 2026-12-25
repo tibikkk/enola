@@ -369,6 +369,7 @@ func (s *Server) registerImpactAnalysisTool() {
 		store := s.eng.Store()
 		report, err := impact.Analyze(s.resolver(store), impact.Request{
 			Target:         args.Target,
+			Targets:        args.Targets,
 			MaxDepth:       args.MaxDepth,
 			MaxNodes:       args.MaxNodes,
 			IncludeForward: args.IncludeForward,
@@ -543,12 +544,13 @@ type endpointImpactArgs struct {
 }
 
 type impactAnalysisArgs struct {
-	Target         string `json:"target" jsonschema:"The node being changed, substring match. Disambiguate with repo:, kind:, file: prefixes."`
-	MaxDepth       int    `json:"max_depth,omitempty" jsonschema:"Hops of impact (1-10). Default 3. It bounds the symbol walk only: a package target lists every package that imports it, at any depth."`
-	MaxNodes       int    `json:"max_nodes,omitempty" jsonschema:"Maximum impacted nodes (1-500). Default 200."`
-	IncludeForward bool   `json:"include_forward,omitempty" jsonschema:"Also show what the target depends on, i.e. what could break it. Default false."`
-	OutputMode     string `json:"output_mode,omitempty" jsonschema:"'summary' (DEFAULT, exact dependent count, breakdown by kind and depth, hotspot modules, cross-repo reach, cycle and layer insights touching the target), 'compact' (dependents by depth), or 'full' (raw JSON graph; can be VERY large). Escalate only when you need specific nodes."`
-	MaxTokens      int    `json:"max_tokens,omitempty" jsonschema:"Approximate token cap on the output. Default: none."`
+	Target         string   `json:"target,omitempty" jsonschema:"The node being changed, substring match. Disambiguate with repo:, kind:, file: prefixes."`
+	Targets        []string `json:"targets,omitempty" jsonschema:"Changed nodes, unioned."`
+	MaxDepth       int      `json:"max_depth,omitempty" jsonschema:"Hops of impact (1-10). Default 3. It bounds the symbol walk only: a package target lists every package that imports it, at any depth."`
+	MaxNodes       int      `json:"max_nodes,omitempty" jsonschema:"Maximum impacted nodes (1-500). Default 200."`
+	IncludeForward bool     `json:"include_forward,omitempty" jsonschema:"Also show what the target depends on. Default false."`
+	OutputMode     string   `json:"output_mode,omitempty" jsonschema:"'summary' (DEFAULT, exact dependent count, breakdown by kind and depth, hotspot modules, cross-repo reach, cycle and layer insights touching the target), 'compact' (dependents by depth), or 'full' (raw JSON; can be VERY large)."`
+	MaxTokens      int      `json:"max_tokens,omitempty" jsonschema:"Approximate token cap on the output. Default: none."`
 }
 
 // compactPerDepthCap bounds how many nodes are listed per depth bucket in the
@@ -564,6 +566,10 @@ const compactPerDepthCap = 40
 // about several nodes at once (a source file, a namespace, a directory): the note
 // says what was walked back from instead.
 func writeImpactResolution(sb *strings.Builder, resp impactResponse) {
+	if len(resp.Targets) > 0 {
+		writeImpactTargets(sb, resp.Targets)
+		return
+	}
 	n := len(resp.Seeds)
 	switch {
 	case n > 0 && resp.SeedKind == impact.SeedsNamespace:
@@ -587,6 +593,15 @@ func writeImpactResolution(sb *strings.Builder, resp impactResponse) {
 	default:
 		writeResolutionNote(sb, resp.Resolution)
 	}
+}
+
+// writeImpactTargets says what each target of a union stood for.
+func writeImpactTargets(sb *strings.Builder, targets []impact.TargetNote) {
+	sb.WriteString("> The union of the dependents of these targets, each counted once. A target among them is part of the change, not a dependent.\n\n")
+	for _, t := range targets {
+		sb.WriteString("- " + t.Describe() + "\n")
+	}
+	sb.WriteString("\n")
 }
 
 // maxImpactPackages caps the per-package dependent counts an impact summary lists.
@@ -1192,10 +1207,33 @@ func (s *Server) renderImpactSummary(resp impactResponse) string {
 		sb.WriteString("\n")
 	}
 
-	writeInsightList(&sb, "Architectural insights touching this target", s.insightsFor(r.Target))
+	writeInsightList(&sb, "Architectural insights touching this target", s.impactInsights(resp))
 
 	sb.WriteString("_Use output_mode=compact for the per-depth dependent list, output_mode=full for the raw graph._\n")
 	return sb.String()
+}
+
+// impactInsights are the insights touching the report's target, or any target of
+// a union, each once.
+func (s *Server) impactInsights(resp impactResponse) []facts.Insight {
+	if len(resp.Targets) == 0 {
+		return s.insightsFor(resp.Target)
+	}
+	var out []facts.Insight
+	seen := map[string]bool{}
+	for _, t := range resp.Targets {
+		name := t.Matched
+		if name == "" {
+			name = t.Query
+		}
+		for _, in := range s.insightsFor(name) {
+			if key := in.Title + "\x00" + in.Description; !seen[key] {
+				seen[key] = true
+				out = append(out, in)
+			}
+		}
+	}
+	return out
 }
 
 // traverseResponse wraps a graph traversal with the optional name resolution.

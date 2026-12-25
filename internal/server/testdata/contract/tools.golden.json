@@ -436,7 +436,7 @@
       "additionalProperties": false,
       "properties": {
         "include_forward": {
-          "description": "Also show what the target depends on, i.e. what could break it. Default false.",
+          "description": "Also show what the target depends on. Default false.",
           "type": "boolean"
         },
         "max_depth": {
@@ -452,17 +452,24 @@
           "type": "integer"
         },
         "output_mode": {
-          "description": "'summary' (DEFAULT, exact dependent count, breakdown by kind and depth, hotspot modules, cross-repo reach, cycle and layer insights touching the target), 'compact' (dependents by depth), or 'full' (raw JSON graph; can be VERY large). Escalate only when you need specific nodes.",
+          "description": "'summary' (DEFAULT, exact dependent count, breakdown by kind and depth, hotspot modules, cross-repo reach, cycle and layer insights touching the target), 'compact' (dependents by depth), or 'full' (raw JSON; can be VERY large).",
           "type": "string"
         },
         "target": {
           "description": "The node being changed, substring match. Disambiguate with repo:, kind:, file: prefixes.",
           "type": "string"
+        },
+        "targets": {
+          "description": "Changed nodes, unioned.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "null",
+            "array"
+          ]
         }
       },
-      "required": [
-        "target"
-      ],
       "type": "object"
     }
   },
