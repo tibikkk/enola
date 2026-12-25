@@ -50,8 +50,7 @@ type Pool struct {
 	graphDirFor func([]string) string
 	slots       chan struct{}
 
-	// checks coalesces proofs that a pooled graph is current: sessions asking for the
-	// same graph while one walk of its trees is running share that walk's answer.
+	// Sessions checking the same graph share one Git capture and content walk.
 	checkMu sync.Mutex
 	checks  map[any]*currentCheck
 
@@ -93,6 +92,9 @@ type sessionState struct {
 	// this session never asked about.
 	reload   []string
 	reloadID string
+	// reloadGit is the Git state the session had verified the dropped graph at. The
+	// artifacts on disk do not record it: they keep the commit of the build.
+	reloadGit engine.GitBaseline
 	// inflight counts this session's calls running now: a graph a call is reading is
 	// never dropped.
 	inflight int
@@ -196,8 +198,8 @@ func (p *Pool) begin(s *Server, builds bool) string {
 		return ""
 	}
 	st.inflight++
-	paths, want := st.reload, st.reloadID
-	st.reload, st.reloadID = nil, ""
+	paths, want, base := st.reload, st.reloadID, st.reloadGit
+	st.reload, st.reloadID, st.reloadGit = nil, "", engine.GitBaseline{}
 	if paths == nil || builds {
 		p.mu.Unlock()
 		return ""
@@ -209,7 +211,7 @@ func (p *Pool) begin(s *Server, builds bool) string {
 		// it is the one generate_snapshot would serve now too.
 		st.graph, pg.lastUsed = pg.g, time.Now()
 		p.mu.Unlock()
-		s.eng.Adopt(pg.g)
+		s.eng.Adopt(pg.g.WithGitBaseline(base))
 		s.AddNotice(fmt.Sprintf("The graph of %s was unloaded to stay inside the server's memory budget; this call is served the copy another session holds.", where))
 		return ""
 	}
@@ -251,12 +253,12 @@ func (p *Pool) begin(s *Server, builds bool) string {
 				p.mu.Unlock()
 				return fmt.Sprintf("The graph of %s was unloaded to stay inside the server's memory budget and was not reloaded: %v. Call generate_snapshot to build it again.", where, errReplaced)
 			}
-			s.eng.Adopt(rc.g)
 		}
 	}
 	if rc.err != nil {
 		return fmt.Sprintf("The graph of %s was unloaded to stay inside the server's memory budget and was not reloaded: %v. Call generate_snapshot to build it again.", where, rc.err)
 	}
+	s.eng.Adopt(rc.g.WithGitBaseline(base))
 	s.AddNotice(fmt.Sprintf("The graph of %s was unloaded to stay inside the server's memory budget, and was reloaded from disk for this call.", where))
 	return ""
 }
@@ -480,6 +482,10 @@ func (p *Pool) enforceLocked() {
 		evicted = true
 		for s, st := range p.sessions {
 			if victim.g.Same(st.graph) {
+				// From the engine: st.graph need not be the session's own view.
+				if g := s.eng.Graph(); victim.g.Same(g) {
+					st.reloadGit = g.GitBaseline()
+				}
 				s.eng.Adopt(nil)
 				st.graph, st.reload, st.reloadID = nil, victim.paths, victim.g.SnapshotID()
 			}
@@ -518,32 +524,30 @@ func (p *Pool) victimLocked(held []*holding) *holding {
 }
 
 type currentCheck struct {
-	done chan struct{}
-	ok   bool
+	done   chan struct{}
+	result engine.ReuseCheck
 }
 
-// current reports whether g is current, as eng.Current does, sharing one walk between
-// every caller that asks while it runs. A caller that arrives after a walk started
-// takes its answer: a file changed between the walk passing it and the caller asking
-// is missed, the same as one changed a moment after a lone walk finished.
-func (p *Pool) current(eng *engine.Engine, g *engine.Graph) bool {
+// current publishes the leader's pre-walk Git state with the walk's answer.
+// A waiter joining mid-walk must not treat newer edits as already verified.
+func (p *Pool) current(eng *engine.Engine, g *engine.Graph) engine.ReuseCheck {
 	key := g.Key()
 	p.checkMu.Lock()
 	if c, ok := p.checks[key]; ok {
 		p.checkMu.Unlock()
 		<-c.done
-		return c.ok
+		return c.result
 	}
 	c := &currentCheck{done: make(chan struct{})}
 	p.checks[key] = c
 	p.checkMu.Unlock()
 
-	c.ok = eng.Current(g)
+	c.result = eng.CheckReuse(g)
 	p.checkMu.Lock()
 	delete(p.checks, key)
 	p.checkMu.Unlock()
 	close(c.done)
-	return c.ok
+	return c.result
 }
 
 // PoolStats is what the pool holds, for tests and the log.
@@ -597,11 +601,17 @@ func (s *Server) reuseGraph(args generateSnapshotArgs) *mcp.CallToolResult {
 	}
 	s.genMu.Lock()
 	defer s.genMu.Unlock()
-	if !s.pool.current(s.eng, g) {
+	check := s.pool.current(s.eng, g)
+	view := s.eng.PrepareReuse(check)
+	if view == nil {
 		return nil
 	}
-	s.eng.Adopt(g)
+	s.eng.Adopt(view)
 	s.snapshotsGenerated = true
+	// Reuse can change the Git baseline without changing the banner cache key.
+	s.freshMu.Lock()
+	s.freshAt = time.Time{}
+	s.freshMu.Unlock()
 	snap := s.eng.Snapshot()
 	where := "Repository: " + snap.Meta.RepoPath
 	if len(paths) > 1 {
