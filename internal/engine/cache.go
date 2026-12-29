@@ -5031,7 +5031,9 @@ import (
 // v1020: Java: a method lists the tables its SQL reads and writes, also through a constant
 // or a native @Query; UPDATE IGNORE and MySQL's own schemas name no table (every language).
 // v1021: PHP: a function lists the tables its SQL reads and writes.
-const cacheVersion = "v1021"
+// v1022: Swift: an asset catalog at the repository root marks an app, as one a level or two
+// down does.
+const cacheVersion = "v1022"
 
 // ExtractorVersion is cacheVersion, named for callers outside this package.
 //

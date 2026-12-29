@@ -115,6 +115,9 @@ func TestAppTargetWithoutIOSMarkers(t *testing.T) {
 		"asset catalog": {map[string]string{
 			"App/Assets.xcassets/Contents.json": `{"info":{"author":"xcode","version":1}}`,
 		}, app},
+		"asset catalog at the root": {map[string]string{
+			"Assets.xcassets/Contents.json": `{"info":{"author":"xcode","version":1}}`,
+		}, app},
 		"xcodegen tool": {map[string]string{
 			"project.yml": "name: Shop\ntargets:\n  Shop:\n    type: tool\n    platform: macOS\n    sources: [App]\n",
 		}, ""},
